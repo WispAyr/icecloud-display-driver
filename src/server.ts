@@ -2,64 +2,76 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import * as protocol from './protocol';
-import { SerialTransport, TcpTransport, Transport } from './transport';
-import { PRESETS, platePreset } from './presets';
-import { displayForEvent } from './sentryflow';
+import * as transport from './transport';
+import { BOLLARDS, getAllBollardIds, getBollard } from './bollards';
+import { PRESETS, entryPreset, exitPreset, DEFAULT_IDLE, EXIT_IDLE } from './presets';
+import { displayForEvent, onPlateDetected, onVehicleExit, applyDefaults, buildWebhookDisplayResponse, buildExitWebhookResponse } from './sentryflow';
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// ── Transport Setup ────────────────────────────────────────────────────
+// ── Health ─────────────────────────────────────────────────────────────
 
-let transport: Transport;
-const address = parseInt(process.env.DISPLAY_ADDRESS ?? '0x64', 16);
-
-function createTransport(): Transport {
-  const tcpHost = process.env.TCP_HOST;
-  const tcpPort = process.env.TCP_PORT ? parseInt(process.env.TCP_PORT) : undefined;
-
-  if (tcpHost && tcpPort) {
-    console.log(`[Transport] TCP mode: ${tcpHost}:${tcpPort}`);
-    return new TcpTransport({ host: tcpHost, port: tcpPort, address });
-  }
-
-  const serialPath = process.env.SERIAL_PORT ?? '/dev/ttyUSB0';
-  const baudRate = parseInt(process.env.SERIAL_BAUD ?? '9600');
-  console.log(`[Transport] Serial mode: ${serialPath} @ ${baudRate}`);
-  return new SerialTransport({ path: serialPath, baudRate, address });
-}
-
-// ── Routes ─────────────────────────────────────────────────────────────
-
-app.get('/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    connected: transport.isConnected,
-    transport: process.env.TCP_HOST ? 'tcp' : 'serial',
-    address: `0x${address.toString(16)}`,
-  });
+app.get('/health', async (_req, res) => {
+  const health = await transport.checkAllHealth();
+  const allOk = Object.values(health).every((h) => h.ok);
+  res.json({ status: allOk ? 'ok' : 'degraded', bollards: health });
 });
 
-app.get('/version', async (_req, res) => {
+// ── Bollards ───────────────────────────────────────────────────────────
+
+app.get('/bollards', async (_req, res) => {
+  const health = await transport.checkAllHealth();
+  const list = getAllBollardIds().map((id) => ({
+    id,
+    ...BOLLARDS[id],
+    status: health[id],
+  }));
+  res.json(list);
+});
+
+app.get('/bollards/:id/config', async (req, res) => {
   try {
-    const packet = protocol.queryVersion(address);
-    const resp = await transport.send(packet, 0x01);
-    res.json({
-      success: true,
-      response: resp ? { data: resp.data.toString('hex'), valid: resp.valid } : null,
-    });
+    const config = await transport.getConfig(req.params.id, 'led');
+    res.json(config);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
+app.post('/bollards/:id/apply-defaults', async (req, res) => {
+  try {
+    await applyDefaults(req.params.id);
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Display ────────────────────────────────────────────────────────────
+
 app.post('/display', async (req, res) => {
   try {
-    const { line = 1, text = '', duration = 10, color = 'green' } = req.body;
-    const packet = protocol.loadTempDisplay(line, duration, color, text, address);
-    const resp = await transport.send(packet, 0x27);
-    res.json({ success: true, response: resp?.valid ?? null });
+    const { bollard = 'krs-entry', line = 1, text = '', duration = 10, color = 'green' } = req.body;
+    const lines: protocol.DisplayLine[] = [{ line, text, color, duration }];
+    const serialData = protocol.buildSerialData(lines);
+    await transport.pushPlateResult(bollard, { content: text, serialData });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/display/idle', async (req, res) => {
+  try {
+    const { bollard = 'krs-entry', line2, line3, line4 } = req.body;
+    const config: transport.IdleTextConfig = {};
+    if (line2) config.line2 = { text: line2.text || line2, color: line2.color ?? 1 };
+    if (line3) config.line3 = { text: line3.text || line3, color: line3.color ?? 1 };
+    if (line4) config.line4 = { text: line4.text || line4, color: line4.color ?? 0 };
+    await transport.setIdleText(bollard, config);
+    res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -67,85 +79,14 @@ app.post('/display', async (req, res) => {
 
 app.post('/display/clear', async (req, res) => {
   try {
-    const { lines = [1, 2, 3, 4] } = req.body;
-    const packet = protocol.cancelTempDisplay(lines, address);
-    const resp = await transport.send(packet, 0x21);
-    res.json({ success: true, response: resp?.valid ?? null });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/display/ad', async (req, res) => {
-  // ⚠️ Manual only — dangerous command
-  try {
-    const { line = 1, text = '', color = 'red' } = req.body;
-    console.warn('[WARNING] Advertisement command sent — manual trigger only');
-    const packet = protocol.loadAdvertisement(line, color, text, address);
-    const resp = await transport.send(packet, 0x25);
-    res.json({ success: true, warning: 'Advertisement command — use with caution', response: resp?.valid ?? null });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/voice/play', async (req, res) => {
-  try {
-    const { ids = [] } = req.body;
-    const packet = protocol.playVoice(ids, address);
-    const resp = await transport.send(packet, 0x22);
-    res.json({ success: true, response: resp?.valid ?? null });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/voice/cache', async (req, res) => {
-  try {
-    const { ids = [] } = req.body;
-    const packet = protocol.cacheVoice(ids, address);
-    const resp = await transport.send(packet, 0x32);
-    res.json({ success: true, response: resp?.valid ?? null });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/traffic-light', async (req, res) => {
-  try {
-    const { state = 'red', duration } = req.body;
-    let packet: Buffer;
-    if (duration && duration > 0) {
-      packet = protocol.trafficLightTimed(duration, address);
-      const resp = await transport.send(packet, 0x13);
-      res.json({ success: true, response: resp?.valid ?? null });
-    } else {
-      packet = protocol.trafficLight(state === 'green', address);
-      const resp = await transport.send(packet, 0x12);
-      res.json({ success: true, response: resp?.valid ?? null });
-    }
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/qr', async (req, res) => {
-  try {
-    const { data = '' } = req.body;
-    const packet = protocol.loadQRCode(data, address);
-    const resp = await transport.send(packet, 0x28);
-    res.json({ success: true, response: resp?.valid ?? null });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/volume', async (req, res) => {
-  try {
-    const { level = 50 } = req.body;
-    const packet = protocol.setVolume(level, address);
-    const resp = await transport.send(packet, 0xf0);
-    res.json({ success: true, response: resp?.valid ?? null });
+    const { bollard = 'krs-entry' } = req.body;
+    // Send cancel temp display packet via pushPlateResult
+    const cancelPacket = protocol.cancelTempDisplay([1, 2, 3, 4]);
+    await transport.pushPlateResult(bollard, {
+      content: '',
+      serialData: [{ serialChannel: 0, data: cancelPacket.toString('base64'), dataLen: cancelPacket.length }],
+    });
+    res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -157,49 +98,93 @@ app.get('/display/presets', (_req, res) => {
     description: p.description,
     lines: p.lines,
   }));
-  list.push({
-    name: 'plate:{REG}',
-    description: 'Welcome display for detected plate — use POST /display/preset/plate:AB12CDE',
-    lines: [
-      { line: 1, text: 'WELCOME', color: 'green', duration: 10 },
-      { line: 2, text: '{REG}', color: 'yellow', duration: 10 },
-    ],
-  });
   res.json(list);
 });
 
 app.post('/display/preset/:name', async (req, res) => {
   try {
     const name = req.params.name;
+    const { bollard = 'krs-entry' } = req.body;
     let preset;
 
-    if (name.startsWith('plate:')) {
-      const reg = name.substring(6);
-      if (!reg) return res.status(400).json({ error: 'Missing plate number' });
-      preset = platePreset(reg);
+    if (name.startsWith('entry:')) {
+      preset = entryPreset(name.substring(6));
+    } else if (name.startsWith('exit:')) {
+      preset = exitPreset(name.substring(5));
     } else {
       preset = PRESETS[name];
     }
 
     if (!preset) return res.status(404).json({ error: `Preset "${name}" not found` });
 
-    for (const line of preset.lines) {
-      const packet = protocol.loadTempDisplay(line.line, line.duration, line.color, line.text, address);
-      await transport.send(packet, 0x27);
-    }
-
+    const serialData = protocol.buildSerialData(preset.lines);
+    const content = preset.lines.map((l) => l.text).join(' ');
+    await transport.pushPlateResult(bollard, { content, serialData });
     res.json({ success: true, preset: preset.name, lines: preset.lines.length });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// SentryFlow webhook endpoint
+// ── Voice ──────────────────────────────────────────────────────────────
+
+app.post('/voice', async (req, res) => {
+  try {
+    const { bollard = 'krs-entry', ids = [] } = req.body;
+    const packet = protocol.playVoice(ids);
+    await transport.pushPlateResult(bollard, {
+      content: '',
+      serialData: [{ serialChannel: 0, data: packet.toString('base64'), dataLen: packet.length }],
+    });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Traffic Light ──────────────────────────────────────────────────────
+
+app.post('/traffic-light', async (req, res) => {
+  try {
+    const { bollard = 'krs-entry', state = 'red', duration } = req.body;
+    let packet: Buffer;
+    if (duration && duration > 0) {
+      packet = protocol.trafficLightTimed(duration);
+    } else {
+      packet = protocol.trafficLight(state === 'green');
+    }
+    await transport.pushPlateResult(bollard, {
+      content: '',
+      serialData: [{ serialChannel: 0, data: packet.toString('base64'), dataLen: packet.length }],
+      openDoor: state === 'green',
+    });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── SentryFlow Event Endpoint ──────────────────────────────────────────
+
 app.post('/sentryflow/event', async (req, res) => {
   try {
     const { eventType, data } = req.body;
-    await displayForEvent(transport, eventType, data);
+    await displayForEvent(null, eventType, data);
     res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Webhook Response Builder Endpoint ──────────────────────────────────
+
+app.post('/webhook/build-response', (req, res) => {
+  try {
+    const { plate, allowed, direction = 'entry' } = req.body;
+    const response = direction === 'exit'
+      ? buildExitWebhookResponse(plate)
+      : buildWebhookDisplayResponse(plate, allowed);
+    res.json(response);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -209,40 +194,37 @@ app.post('/sentryflow/event', async (req, res) => {
 
 const PORT = parseInt(process.env.HTTP_PORT ?? '3950');
 
-async function loadDefaultPreset(): Promise<void> {
-  const preset = PRESETS['default'];
-  if (!preset) return;
-  console.log('[Startup] Loading default idle display...');
-  for (const line of preset.lines) {
-    const packet = protocol.loadTempDisplay(line.line, line.duration, line.color, line.text, address);
-    await transport.send(packet, 0x27);
+async function applyStartupDefaults(): Promise<void> {
+  console.log('[Startup] Applying default idle text to all bollards...');
+  for (const id of getAllBollardIds()) {
+    try {
+      await applyDefaults(id);
+      console.log(`[Startup] ✅ ${id} defaults applied`);
+    } catch (err: any) {
+      console.error(`[Startup] ❌ ${id} failed: ${err.message}`);
+    }
   }
-  console.log('[Startup] Default display loaded');
 }
 
 async function main() {
-  transport = createTransport();
-
-  transport.on('connected', () => console.log('[Transport] Connected'));
-  transport.on('disconnected', () => console.log('[Transport] Disconnected'));
-  transport.on('error', (err) => console.error('[Transport] Error:', err.message));
-
-  try {
-    await transport.connect();
-    // Load default idle display on startup
-    await loadDefaultPreset();
-  } catch (err: any) {
-    console.error(`[Transport] Initial connection failed: ${err.message}`);
-    console.log('[Transport] Will retry in background...');
-    // Load default when reconnected
-    transport.once('connected', () => loadDefaultPreset().catch(console.error));
+  // Login to all bollards on startup
+  for (const id of getAllBollardIds()) {
+    try {
+      await transport.login(id);
+      console.log(`[Startup] ✅ Logged in to ${id}`);
+    } catch (err: any) {
+      console.error(`[Startup] ❌ Login failed for ${id}: ${err.message}`);
+    }
   }
+
+  // Apply default idle text
+  await applyStartupDefaults();
 
   app.listen(PORT, () => {
     console.log(`[IceCloud Display Driver] HTTP API on port ${PORT}`);
+    console.log(`[IceCloud Display Driver] Transport: HTTP/CGI (no serial)`);
+    console.log(`[IceCloud Display Driver] Bollards: ${getAllBollardIds().join(', ')}`);
   });
 }
 
 main().catch(console.error);
-
-export { transport, displayForEvent };

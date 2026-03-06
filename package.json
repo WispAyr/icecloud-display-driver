@@ -1,7 +1,7 @@
 {
   "name": "icecloud-display-driver",
-  "version": "1.0.0",
-  "description": "Node.js driver and HTTP API for IceCloud ANPR bollard LED display screens via RS-485",
+  "version": "2.0.0",
+  "description": "HTTP API for IceCloud ANPR bollard LED displays via CGI/HTTP transport",
   "main": "dist/server.js",
   "scripts": {
     "build": "tsc",
@@ -11,8 +11,7 @@
   "dependencies": {
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
-    "express": "^4.21.2",
-    "serialport": "^12.0.0"
+    "express": "^4.21.2"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

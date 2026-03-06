@@ -1,9 +1,9 @@
-export interface DisplayLine {
-  line: number;
-  text: string;
-  color: 'red' | 'green' | 'yellow';
-  duration: number;
-}
+/**
+ * Display Presets — idle and real-time display configurations
+ */
+
+import type { DisplayLine } from './protocol';
+import type { IdleTextConfig } from './transport';
 
 export interface Preset {
   name: string;
@@ -11,10 +11,26 @@ export interface Preset {
   lines: DisplayLine[];
 }
 
+// ── Idle Presets (set via CGI set.cgi) ──────────────────────────────────
+
+export const DEFAULT_IDLE: IdleTextConfig = {
+  line2: { text: 'Kyle Rise', color: 1 },   // green
+  line3: { text: 'Car Park', color: 1 },     // green
+  line4: { text: '5 MPH', color: 0 },        // red
+};
+
+export const EXIT_IDLE: IdleTextConfig = {
+  line2: { text: 'Kyle Rise', color: 1 },
+  line3: { text: 'GIVE WAY', color: 0 },
+  line4: { text: 'Thank You', color: 1 },
+};
+
+// ── Real-time Presets (sent via pushPlateResult) ────────────────────────
+
 export const PRESETS: Record<string, Preset> = {
   default: {
     name: 'default',
-    description: 'Default idle display — shown on startup',
+    description: 'Default idle display',
     lines: [
       { line: 1, text: 'Kyle Rise', color: 'green', duration: 0 },
       { line: 2, text: 'Car Park', color: 'green', duration: 0 },
@@ -34,16 +50,25 @@ export const PRESETS: Record<string, Preset> = {
     name: 'full',
     description: 'Car park full warning',
     lines: [
-      { line: 1, text: 'CAR PARK FULL', color: 'red', duration: 0 },
-      { line: 2, text: 'Please Wait', color: 'red', duration: 0 },
+      { line: 1, text: 'CAR PARK', color: 'red', duration: 0 },
+      { line: 2, text: 'FULL', color: 'red', duration: 0 },
+      { line: 3, text: 'Please Wait', color: 'red', duration: 0 },
     ],
   },
-  entry: {
-    name: 'entry',
-    description: 'Entry point display',
+  denied: {
+    name: 'denied',
+    description: 'Access denied',
     lines: [
-      { line: 1, text: '5 MPH', color: 'yellow', duration: 0 },
-      { line: 2, text: 'ANPR Active', color: 'green', duration: 0 },
+      { line: 1, text: 'NO ENTRY', color: 'red', duration: 10 },
+      { line: 2, text: 'Access Denied', color: 'red', duration: 10 },
+    ],
+  },
+  closed: {
+    name: 'closed',
+    description: 'Car park closed',
+    lines: [
+      { line: 1, text: 'CAR PARK', color: 'red', duration: 0 },
+      { line: 2, text: 'CLOSED', color: 'red', duration: 0 },
     ],
   },
   exit: {
@@ -54,23 +79,33 @@ export const PRESETS: Record<string, Preset> = {
       { line: 2, text: 'Thank You', color: 'green', duration: 0 },
     ],
   },
-  closed: {
-    name: 'closed',
-    description: 'Car park closed',
-    lines: [
-      { line: 1, text: 'CAR PARK CLOSED', color: 'red', duration: 0 },
-    ],
-  },
 };
 
-/** Generate a plate-specific preset */
-export function platePreset(reg: string): Preset {
+/** Generate entry preset with plate */
+export function entryPreset(plate: string): Preset {
   return {
-    name: `plate:${reg}`,
-    description: `Welcome display for plate ${reg}`,
+    name: `entry:${plate}`,
+    description: `Welcome display for ${plate}`,
     lines: [
       { line: 1, text: 'WELCOME', color: 'green', duration: 10 },
-      { line: 2, text: reg.toUpperCase(), color: 'yellow', duration: 10 },
+      { line: 2, text: plate.toUpperCase(), color: 'yellow', duration: 10 },
     ],
   };
+}
+
+/** Generate exit preset with plate */
+export function exitPreset(plate: string): Preset {
+  return {
+    name: `exit:${plate}`,
+    description: `Goodbye display for ${plate}`,
+    lines: [
+      { line: 1, text: 'GOODBYE', color: 'green', duration: 8 },
+      { line: 2, text: plate.toUpperCase(), color: 'yellow', duration: 8 },
+    ],
+  };
+}
+
+/** Generate plate preset (backwards compat) */
+export function platePreset(reg: string): Preset {
+  return entryPreset(reg);
 }

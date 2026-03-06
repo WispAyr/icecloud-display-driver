@@ -1,287 +1,285 @@
 /**
- * Transport layer — serial (RS-485) and TCP socket
+ * IceCloud HTTP/CGI Transport
+ *
+ * Replaces RS-485 serial transport with HTTP CGI calls to the bollard.
+ * - Login via /cgi-bin/login.cgi with MD5 hashed password
+ * - Cookie-based session management
+ * - getConfig/setConfig via CGI for idle text
+ * - pushPlateResult via port 80 for real-time LED updates
  */
 
-import { EventEmitter } from 'events';
-import net from 'net';
-import { parsePacket, ParsedPacket, TERMINATOR, DANGEROUS_COMMANDS } from './protocol';
+import http from 'http';
+import { createHash } from 'crypto';
+import { BollardConfig, BOLLARDS, getAllBollardIds } from './bollards';
 
-export interface TransportOptions {
-  address?: number;
-  responseTimeoutMs?: number;
+export interface IceCloudSession {
+  bollardId: string;
+  config: BollardConfig;
+  cookie: string | null;
+  loggedIn: boolean;
+  lastLogin: number;
 }
 
-interface QueuedCommand {
-  packet: Buffer;
-  cmd: number;
-  resolve: (p: ParsedPacket | null) => void;
-  reject: (err: Error) => void;
+const sessions: Map<string, IceCloudSession> = new Map();
+
+function getSession(bollardId: string): IceCloudSession {
+  let session = sessions.get(bollardId);
+  if (!session) {
+    const config = BOLLARDS[bollardId];
+    if (!config) throw new Error(`Unknown bollard: ${bollardId}`);
+    session = { bollardId, config, cookie: null, loggedIn: false, lastLogin: 0 };
+    sessions.set(bollardId, session);
+  }
+  return session;
 }
 
-abstract class BaseTransport extends EventEmitter {
-  protected address: number;
-  protected responseTimeoutMs: number;
-  protected connected = false;
-  private queue: QueuedCommand[] = [];
-  private processing = false;
-  private rxBuffer = Buffer.alloc(0);
-
-  constructor(opts: TransportOptions = {}) {
-    super();
-    this.address = opts.address ?? 0x64;
-    this.responseTimeoutMs = opts.responseTimeoutMs ?? 3000;
-  }
-
-  get isConnected(): boolean {
-    return this.connected;
-  }
-
-  protected abstract writeRaw(data: Buffer): void;
-  abstract connect(): Promise<void>;
-  abstract disconnect(): Promise<void>;
-
-  protected onData(chunk: Buffer): void {
-    this.rxBuffer = Buffer.concat([this.rxBuffer, chunk]);
-    // Look for terminator
-    let idx: number;
-    while ((idx = this.rxBuffer.indexOf(TERMINATOR)) !== -1) {
-      const frame = this.rxBuffer.subarray(0, idx + 1);
-      this.rxBuffer = this.rxBuffer.subarray(idx + 1);
-      const parsed = parsePacket(frame);
-      if (parsed) {
-        this.emit('response', parsed);
-      }
-    }
-    // Prevent buffer growing forever
-    if (this.rxBuffer.length > 1024) {
-      this.rxBuffer = Buffer.alloc(0);
-    }
-  }
-
-  async send(packet: Buffer, cmd: number): Promise<ParsedPacket | null> {
-    return new Promise((resolve, reject) => {
-      this.queue.push({ packet, cmd, resolve, reject });
-      this.processQueue();
-    });
-  }
-
-  private async processQueue(): Promise<void> {
-    if (this.processing || this.queue.length === 0) return;
-    this.processing = true;
-
-    while (this.queue.length > 0) {
-      const item = this.queue.shift()!;
-      try {
-        const result = await this.sendOne(item.packet, item.cmd);
-        item.resolve(result);
-      } catch (err) {
-        item.reject(err as Error);
-      }
-    }
-
-    this.processing = false;
-  }
-
-  private sendOne(packet: Buffer, cmd: number): Promise<ParsedPacket | null> {
-    return new Promise((resolve, reject) => {
-      if (!this.connected) {
-        return reject(new Error('Not connected'));
-      }
-
-      const timeout = setTimeout(() => {
-        this.removeListener('response', handler);
-        resolve(null); // timeout = no response
-      }, this.responseTimeoutMs);
-
-      const handler = (parsed: ParsedPacket) => {
-        clearTimeout(timeout);
-        this.removeListener('response', handler);
-
-        // Add spacing for dangerous commands
-        if (DANGEROUS_COMMANDS.has(cmd)) {
-          setTimeout(() => resolve(parsed), 50);
-        } else {
-          resolve(parsed);
-        }
-      };
-
-      this.once('response', handler);
-
-      try {
-        this.writeRaw(packet);
-      } catch (err) {
-        clearTimeout(timeout);
-        this.removeListener('response', handler);
-        reject(err);
-      }
-    });
-  }
-}
-
-// ── Serial Transport ───────────────────────────────────────────────────
-
-export interface SerialTransportOptions extends TransportOptions {
-  path: string;
-  baudRate?: number;
-}
-
-export class SerialTransport extends BaseTransport {
-  private path: string;
-  private baudRate: number;
-  private port: any = null; // SerialPort instance
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-  constructor(opts: SerialTransportOptions) {
-    super(opts);
-    this.path = opts.path;
-    this.baudRate = opts.baudRate ?? 9600;
-  }
-
-  protected writeRaw(data: Buffer): void {
-    if (this.port && this.port.isOpen) {
-      this.port.write(data);
-    }
-  }
-
-  async connect(): Promise<void> {
-    const { SerialPort } = await import('serialport');
-    return new Promise((resolve, reject) => {
-      this.port = new SerialPort({
-        path: this.path,
-        baudRate: this.baudRate,
-        dataBits: 8,
-        parity: 'none',
-        stopBits: 1,
-      });
-
-      this.port.on('open', () => {
-        this.connected = true;
-        this.emit('connected');
-        resolve();
-      });
-
-      this.port.on('data', (chunk: Buffer) => this.onData(chunk));
-
-      this.port.on('error', (err: Error) => {
-        this.emit('error', err);
-        if (!this.connected) reject(err);
-      });
-
-      this.port.on('close', () => {
-        this.connected = false;
-        this.emit('disconnected');
-        this.scheduleReconnect();
-      });
-    });
-  }
-
-  async disconnect(): Promise<void> {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    return new Promise((resolve) => {
-      if (this.port && this.port.isOpen) {
-        this.port.close(() => {
-          this.connected = false;
-          resolve();
+function httpRequest(
+  options: { hostname: string; port: number; path: string; method?: string; headers?: Record<string, string> },
+  body?: string
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: options.hostname,
+        port: options.port,
+        path: options.path,
+        method: options.method || 'GET',
+        headers: {
+          ...(body ? { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body).toString() } : {}),
+          ...options.headers,
+        },
+        timeout: 8000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          // Capture set-cookie
+          const setCookie = res.headers['set-cookie'];
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
         });
-      } else {
-        resolve();
       }
-    });
+    );
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+function httpRequestJson(
+  options: { hostname: string; port: number; path: string; method?: string; headers?: Record<string, string> },
+  jsonBody?: any
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  const bodyStr = jsonBody ? JSON.stringify(jsonBody) : undefined;
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: options.hostname,
+        port: options.port,
+        path: options.path,
+        method: options.method || 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(bodyStr ? { 'Content-Length': Buffer.byteLength(bodyStr).toString() } : {}),
+          ...options.headers,
+        },
+        timeout: 8000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
+
+// ── Login ──────────────────────────────────────────────────────────────
+
+export async function login(bollardId: string): Promise<void> {
+  const session = getSession(bollardId);
+  const { config } = session;
+  const md5pass = createHash('md5').update(config.password).digest('hex');
+  const body = `username=${config.username}&passwd=${md5pass}`;
+
+  const res = await httpRequest(
+    { hostname: config.host, port: config.port, path: '/cgi-bin/login.cgi', method: 'POST' },
+    body
+  );
+
+  // Extract cookie from set-cookie header
+  const setCookies = res.headers['set-cookie'];
+  if (setCookies && setCookies.length > 0) {
+    session.cookie = setCookies.map((c) => c.split(';')[0]).join('; ');
+  }
+  session.loggedIn = true;
+  session.lastLogin = Date.now();
+  console.log(`[Transport] Logged in to ${config.name} (${config.host})`);
+}
+
+async function ensureLoggedIn(bollardId: string): Promise<IceCloudSession> {
+  const session = getSession(bollardId);
+  // Re-login if never logged in or session older than 10 minutes
+  if (!session.loggedIn || Date.now() - session.lastLogin > 10 * 60 * 1000) {
+    await login(bollardId);
+  }
+  return session;
+}
+
+async function authedRequest(
+  bollardId: string,
+  path: string,
+  method: string = 'GET',
+  body?: string,
+  retry = true
+): Promise<string> {
+  const session = await ensureLoggedIn(bollardId);
+  const { config } = session;
+  const headers: Record<string, string> = {};
+  if (session.cookie) headers['Cookie'] = session.cookie;
+
+  const res = await httpRequest(
+    { hostname: config.host, port: config.port, path, method, headers },
+    body
+  );
+
+  // If unauthorized, re-login and retry once
+  if (res.status === 401 && retry) {
+    session.loggedIn = false;
+    return authedRequest(bollardId, path, method, body, false);
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer) return;
-    this.reconnectTimer = setTimeout(async () => {
-      this.reconnectTimer = null;
-      try {
-        await this.connect();
-        console.log('[Serial] Reconnected');
-      } catch {
-        console.log('[Serial] Reconnect failed, retrying in 5s...');
-        this.scheduleReconnect();
-      }
-    }, 5000);
+  return res.body;
+}
+
+// ── Config Operations ──────────────────────────────────────────────────
+
+export async function getConfig(bollardId: string, key: string = 'led'): Promise<any> {
+  const body = await authedRequest(bollardId, `/cgi-bin/get.cgi?key=${key}`);
+  try {
+    return JSON.parse(body);
+  } catch {
+    return body;
   }
 }
 
-// ── TCP Transport ──────────────────────────────────────────────────────
-
-export interface TcpTransportOptions extends TransportOptions {
-  host: string;
-  port: number;
+export async function setConfig(bollardId: string, params: Record<string, string | number>): Promise<boolean> {
+  const encoded = Object.entries(params)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+    .join('&');
+  const body = await authedRequest(bollardId, '/cgi-bin/set.cgi', 'POST', encoded);
+  return body.trim() === '0';
 }
 
-export class TcpTransport extends BaseTransport {
-  private host: string;
-  private port: number;
-  private socket: net.Socket | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+// ── Push Plate Result (Real-time LED) ──────────────────────────────────
 
-  constructor(opts: TcpTransportOptions) {
-    super(opts);
-    this.host = opts.host;
-    this.port = opts.port;
-  }
+export interface PushPlateOptions {
+  content: string;
+  serialData?: Array<{ serialChannel: number; data: string; dataLen: number }>;
+  openDoor?: boolean;
+}
 
-  protected writeRaw(data: Buffer): void {
-    if (this.socket && !this.socket.destroyed) {
-      this.socket.write(data);
-    }
-  }
+export async function pushPlateResult(bollardId: string, options: PushPlateOptions): Promise<boolean> {
+  const session = getSession(bollardId);
+  const { config } = session;
 
-  async connect(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.socket = new net.Socket();
+  const payload = {
+    Response_AlarmInfoPlate: {
+      info: 'ok',
+      content: options.content,
+      is_pay: options.openDoor ? 'true' : 'false',
+      ...(options.serialData ? { serialData: options.serialData } : {}),
+    },
+  };
 
-      this.socket.connect(this.port, this.host, () => {
-        this.connected = true;
-        this.emit('connected');
-        resolve();
-      });
-
-      this.socket.on('data', (chunk: Buffer) => this.onData(chunk));
-
-      this.socket.on('error', (err: Error) => {
-        this.emit('error', err);
-        if (!this.connected) reject(err);
-      });
-
-      this.socket.on('close', () => {
-        this.connected = false;
-        this.emit('disconnected');
-        this.scheduleReconnect();
-      });
-    });
-  }
-
-  async disconnect(): Promise<void> {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.socket) {
-      this.socket.destroy();
-      this.socket = null;
-      this.connected = false;
-    }
-  }
-
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer) return;
-    this.reconnectTimer = setTimeout(async () => {
-      this.reconnectTimer = null;
-      try {
-        await this.connect();
-        console.log('[TCP] Reconnected');
-      } catch {
-        console.log('[TCP] Reconnect failed, retrying in 5s...');
-        this.scheduleReconnect();
-      }
-    }, 5000);
+  try {
+    const res = await httpRequestJson(
+      { hostname: config.host, port: config.webPort, path: '/pushPlateResult', method: 'POST' },
+      payload
+    );
+    return res.status === 200;
+  } catch (err: any) {
+    console.error(`[Transport] pushPlateResult failed for ${bollardId}: ${err.message}`);
+    return false;
   }
 }
 
-export type Transport = SerialTransport | TcpTransport;
+// ── Health Check ───────────────────────────────────────────────────────
+
+export async function checkHealth(bollardId: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await ensureLoggedIn(bollardId);
+    const config = await getConfig(bollardId, 'device_param');
+    return { ok: !!config };
+  } catch (err: any) {
+    return { ok: false, error: err.message };
+  }
+}
+
+export async function checkAllHealth(): Promise<Record<string, { ok: boolean; error?: string }>> {
+  const results: Record<string, { ok: boolean; error?: string }> = {};
+  for (const id of getAllBollardIds()) {
+    results[id] = await checkHealth(id);
+  }
+  return results;
+}
+
+// ── Idle Text (via CGI set.cgi) ────────────────────────────────────────
+
+export interface IdleTextConfig {
+  line2?: { text: string; color: number }; // color: 0=red, 1=green
+  line3?: { text: string; color: number };
+  line4?: { text: string; color: number };
+}
+
+export async function setIdleText(bollardId: string, config: IdleTextConfig): Promise<boolean> {
+  // First get current config to build flat payload
+  const ledConfig = await getConfig(bollardId, 'led');
+  const led = ledConfig?.led || ledConfig;
+  if (!led || !led.rule) throw new Error('Failed to read LED config');
+
+  // Build flat params from current config
+  const flat: Record<string, string | number> = {};
+  flat['key'] = 'led';
+
+  // Copy non-rule fields
+  for (const [k, v] of Object.entries(led)) {
+    if (k !== 'rule') flat[k] = v as string | number;
+  }
+
+  // Flatten rules
+  for (let i = 0; i < led.rule.length; i++) {
+    const n = i + 1;
+    for (const [field, val] of Object.entries(led.rule[i])) {
+      flat[`${field}${n}`] = val as string | number;
+    }
+  }
+
+  // Apply line changes
+  const direction = BOLLARDS[bollardId]?.direction || 'entrance';
+  for (const [lineKey, lineConfig] of Object.entries(config)) {
+    if (!lineConfig) continue;
+    const n = lineKey === 'line2' ? 2 : lineKey === 'line3' ? 3 : 4;
+
+    for (const prefix of ['entrance_idle_custom', 'entrance_busy_custom', 'exit_idle_custom', 'exit_busy_custom']) {
+      flat[`${prefix}${n}`] = lineConfig.text;
+    }
+    for (const prefix of ['entrance_idle_enable', 'entrance_busy_enable', 'exit_idle_enable', 'exit_busy_enable']) {
+      flat[`${prefix}${n}`] = lineConfig.text ? 1 : 0;
+    }
+    for (const prefix of ['entrance_color', 'exit_color', 'entrance_temp_color', 'exit_temp_color', 'entrance_card_color', 'exit_card_color']) {
+      flat[`${prefix}${n}`] = lineConfig.color;
+    }
+  }
+
+  return setConfig(bollardId, flat);
+}
